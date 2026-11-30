@@ -90,9 +90,30 @@ internal static class Desktop
     [DllImport("user32")] internal static extern IntPtr SetWinEventHook(uint first,uint last,IntPtr module,ForegroundChanged handler,uint pid,uint thread,uint flags);
     [DllImport("user32")] internal static extern bool UnhookWinEvent(IntPtr hook);
 
-    internal static IntPtr AutoHideWindow(IntPtr previous, IntPtr dock)
+    [DllImport("user32")] static extern short GetAsyncKeyState(int key);
+
+    internal static bool IsTaskSwitcher(IntPtr window,IntPtr previousSwitcher)
     {
-        IntPtr window=GetForegroundWindow();
+        if (window==IntPtr.Zero) return false;
+        var cls=new StringBuilder(64);
+        GetClassName(window,cls,cls.Capacity);
+        switch (cls.ToString()) {
+            case "XamlExplorerHostIslandWindow":
+                // Explorer reuses this class. Recognize Alt entry, then track this switcher
+                // until focus returns to an app (including the latched Ctrl+Alt+Tab UI).
+                if (window!=previousSwitcher && GetAsyncKeyState(0x12)>=0) return false;
+                break;
+            case "MultitaskingViewFrame": case "TaskSwitcherWnd": case "#32771": break;
+            default: return false;
+        }
+        int owner,shell;
+        GetWindowThreadProcessId(window,out owner);
+        GetWindowThreadProcessId(GetShellWindow(),out shell);
+        return owner!=0 && owner==shell;
+    }
+
+    internal static IntPtr AutoHideWindow(IntPtr window, IntPtr previous, IntPtr dock)
+    {
         int pid;
         GetWindowThreadProcessId(window,out pid);
         // Keep tracking the underlying app while interacting with the Dock or its menus.

@@ -45,7 +45,7 @@ class Dock : Window
     Desktop.ForegroundChanged foregroundChanged;
     IntPtr foregroundHook, locationHook, dockHandle;
     bool locationUpdateQueued;
-    IntPtr autoHideWindow;
+    IntPtr autoHideWindow, switcherWindow;
     bool dockRevealed=true;
 
     [STAThread]
@@ -159,8 +159,19 @@ class Dock : Window
     void UpdateAutoHide()
     {
         if (dockHandle==IntPtr.Zero) return;
+        IntPtr foreground=Desktop.GetForegroundWindow();
+        if (Desktop.IsTaskSwitcher(foreground,switcherWindow)) {
+            if (switcherWindow!=foreground) {
+                edgeDwell.Reset();
+                SetDockRevealed(false,true);
+                switcherWindow=foreground;
+            }
+            return;
+        }
+        if (foreground==IntPtr.Zero && switcherWindow!=IntPtr.Zero) return;
+        switcherWindow=IntPtr.Zero;
         bool wasAutoHide=autoHideWindow!=IntPtr.Zero;
-        autoHideWindow=Desktop.AutoHideWindow(autoHideWindow,dockHandle);
+        autoHideWindow=Desktop.AutoHideWindow(foreground,autoHideWindow,dockHandle);
         bool autoHide=autoHideWindow!=IntPtr.Zero;
         bool keepVisible=dockRevealed && wasAutoHide;
         bool pointerInRange=autoHide && Desktop.PointerRevealsDock(dockHandle,keepVisible);
@@ -169,14 +180,18 @@ class Dock : Window
         bool show=!autoHide || (pointerInRange && (keepVisible || edgeDwell.ElapsedMilliseconds>=2000)) ||
             openingTrayMenu || dragging!=null || dropMark.IsVisible ||
             row.Children.OfType<Button>().Any(b=>b.ContextMenu!=null && b.ContextMenu.IsOpen);
-        if (show==dockRevealed) return;
+        if (show!=dockRevealed) SetDockRevealed(show,false);
+    }
+
+    void SetDockRevealed(bool show,bool immediate)
+    {
         dockRevealed=show;
         var surface=(Grid)Content;
         double opacity=surface.Opacity, offset=dockMotion.Y;
         double target=show ? 1 : 0;
         surface.Opacity=target;
         dockMotion.Y=show ? 0 : 6;
-        if (!SystemParameters.ClientAreaAnimation) {
+        if (immediate || !SystemParameters.ClientAreaAnimation) {
             surface.BeginAnimation(OpacityProperty,null);
             dockMotion.BeginAnimation(TranslateTransform.YProperty,null);
             Desktop.OverlayVisible(dockHandle,show);
