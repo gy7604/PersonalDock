@@ -33,9 +33,7 @@ class Dock : Window
     readonly Stopwatch edgeDwell = new Stopwatch();
     readonly TranslateTransform dockMotion = new TranslateTransform();
     readonly Canvas bursts = new Canvas { IsHitTestVisible = false };
-    readonly TextBlock clock = new TextBlock { FontFamily = new FontFamily("Segoe UI"), FontSize = 14 };
-    readonly TextBlock date = new TextBlock { FontFamily = new FontFamily("Malgun Gothic"), FontSize = 11 };
-    readonly StackPanel clockPanel = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4,0,4,0) };
+    TextBlock clock, date;
     static readonly System.Globalization.CultureInfo Korean = System.Globalization.CultureInfo.GetCultureInfo("ko-KR");
     int size = 48;
     bool light;
@@ -78,9 +76,6 @@ class Dock : Window
 
     Dock(bool checking)
     {
-        clock.TextAlignment = date.TextAlignment = TextAlignment.Center;
-        clockPanel.Children.Add(clock);
-        clockPanel.Children.Add(date);
         Title = "개인 Dock";
         WindowStyle = WindowStyle.None;
         ResizeMode = ResizeMode.NoResize;
@@ -375,6 +370,27 @@ class Dock : Window
         return menu;
     }
 
+    Grid ShelfItem(FrameworkElement icon,double slotWidth,double faceWidth,TileBrush mirror)
+    {
+        var face=new Grid { Width=slotWidth, Height=size*1.25 };
+        if (mirror!=null) {
+            var shadow=new RadialGradientBrush(Color.FromArgb(105,12,19,29),Colors.Transparent);
+            face.Children.Add(new Ellipse { Width=faceWidth+size*.04,Height=size*.12,Fill=shadow,
+                VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,size*.82,0,0),IsHitTestVisible=false });
+            mirror.Stretch=Stretch.Fill;
+            mirror.RelativeTransform=new ScaleTransform(1,-1,.5,.5);
+            face.Children.Add(new System.Windows.Shapes.Rectangle { Width=faceWidth,Height=size*.29,Fill=mirror,
+                OpacityMask=new LinearGradientBrush(Color.FromArgb(103,255,255,255),Colors.Transparent,90),
+                VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,size*.87,0,0),IsHitTestVisible=false });
+        }
+        double height=double.IsNaN(icon.Height) ? size*.68 : icon.Height;
+        icon.Margin=new Thickness(0,size*.83-height,0,0);
+        icon.VerticalAlignment=VerticalAlignment.Top;
+        icon.HorizontalAlignment=HorizontalAlignment.Center;
+        face.Children.Add(icon);
+        return face;
+    }
+
     void Refresh()
     {
         shelf.Light=light;
@@ -408,21 +424,8 @@ class Dock : Window
             }
             catch (Exception) { /* Missing shortcuts remain removable. */ }
             bool active = windows.Any(x=>Matches(path,x.Path));
-            var face = new Grid { Width=size, Height=size*1.25 };
             var image=icon as Image;
-            if (image!=null) {
-                var shadow=new RadialGradientBrush(Color.FromArgb(105,12,19,29),Colors.Transparent);
-                face.Children.Add(new Ellipse {Width=size*.72,Height=size*.12,Fill=shadow,
-                    VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,size*.82,0,0),IsHitTestVisible=false});
-                var mirror=new ImageBrush(image.Source) { Stretch=Stretch.Fill,RelativeTransform=new ScaleTransform(1,-1,.5,.5) };
-                face.Children.Add(new System.Windows.Shapes.Rectangle { Width=size*.68,Height=size*.29,Fill=mirror,
-                    OpacityMask=new LinearGradientBrush(Color.FromArgb(103,255,255,255),Colors.Transparent,90),
-                    VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,size*.87,0,0),IsHitTestVisible=false });
-            }
-            icon.Margin=new Thickness(0,size*.15,0,0);
-            icon.VerticalAlignment = VerticalAlignment.Top;
-            icon.HorizontalAlignment = HorizontalAlignment.Center;
-            face.Children.Add(icon);
+            var face=ShelfItem(icon,size,size*.68,image==null ? null : new ImageBrush(image.Source));
             if (active) face.Children.Add(new Ellipse { Fill=light ? Brushes.DarkSlateGray : Brushes.Aquamarine,
                 Width=4,Height=4,VerticalAlignment=VerticalAlignment.Bottom, Margin=new Thickness(0,0,0,2) });
             var button = Tile(icon, title, face);
@@ -462,16 +465,22 @@ class Dock : Window
         }
         var ink = light ? Brushes.Black : Brushes.White;
         row.Children.Add(new Border { Width=1,Height=size*.55,Background=ColorBrush("#709BAFBB"),Margin=new Thickness(5,0,6,0) });
-        var quick = Tile(new TextBlock { Text="\uE713",FontFamily=new FontFamily("Segoe MDL2 Assets"),FontSize=19,Foreground=ink }, "빠른 설정 (Win+A)");
-        clockPanel.VerticalAlignment=VerticalAlignment.Bottom;
-        clockPanel.Margin=new Thickness(4,0,4,4);
-        quick.VerticalAlignment=VerticalAlignment.Bottom;
+        var gear=new Viewbox { Width=size*.68, Height=size*.68,
+            Child=new TextBlock { Text="\uE713",FontFamily=new FontFamily("Segoe MDL2 Assets"),Foreground=ink } };
+        var quick=Tile(gear,"빠른 설정 (Win+A)",ShelfItem(gear,size,gear.Width,new VisualBrush(gear)));
         quick.ToolTip = "빠른 설정 (Win+A) · 우클릭하면 Dock 설정";
         quick.Click += delegate { Desktop.QuickSettings(); };
         row.Children.Add(quick);
-        clock.Foreground = date.Foreground = ink;
+        clock=new TextBlock { FontFamily=new FontFamily("Segoe UI"),FontSize=14,FontWeight=FontWeights.SemiBold,
+            Foreground=ink,TextAlignment=TextAlignment.Center };
+        date=new TextBlock { FontFamily=new FontFamily("Malgun Gothic"),FontSize=11,
+            Foreground=ink,TextAlignment=TextAlignment.Center };
+        var lines=new StackPanel();
+        lines.Children.Add(clock);
+        lines.Children.Add(date);
         UpdateClock();
-        row.Children.Add(clockPanel);
+        row.Children.Add(new Viewbox { Child=lines, Height=size*.86, VerticalAlignment=VerticalAlignment.Bottom,
+            Margin=new Thickness(4,0,4,0) });
         quick.ContextMenu = GlassMenu();
         Add(quick.ContextMenu, "앱 추가…", delegate {
             var dialog = new OpenFileDialog { Filter = "앱 또는 바로 가기|*.exe;*.lnk", Multiselect = true, DereferenceLinks = false };
