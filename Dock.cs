@@ -41,6 +41,8 @@ class Dock : Window
 
     Desktop.ForegroundChanged foregroundChanged;
     IntPtr foregroundHook, dockHandle;
+    Desktop.BottomAppBar appBar;
+    bool positionQueued;
 
     [STAThread]
     static int Main(string[] args)
@@ -101,18 +103,28 @@ class Dock : Window
         timer.Tick += delegate {
 
             if (!checking && suppressTaskbar) Desktop.TaskbarVisible(false);
+            if (appBar!=null && !appBar.Registered) Position();
             if (!checking) Desktop.AlignStartPanel(dockHandle);
             Poll();
         };
         Loaded += delegate {
             if (!checking) {
                 dockHandle = new WindowInteropHelper(this).Handle;
+                appBar=new Desktop.BottomAppBar(dockHandle);
+                HwndSource.FromHwnd(dockHandle).AddHook(AppBarMessage);
+                Position();
                 foregroundChanged = delegate { Desktop.AlignStartPanel(dockHandle); };
                 foregroundHook = Desktop.SetWinEventHook(3,3,IntPtr.Zero,foregroundChanged,0,0,0);
                 Desktop.AlignStartPanel(dockHandle);
             }
             if (!checking && suppressTaskbar) Desktop.TaskbarVisible(false);
             timer.Start();
+        };
+        Closing += delegate {
+            if (appBar==null) return;
+            HwndSource.FromHwnd(dockHandle).RemoveHook(AppBarMessage);
+            appBar.Remove();
+            appBar=null;
         };
         Closed += delegate {
             if (foregroundHook != IntPtr.Zero) Desktop.UnhookWinEvent(foregroundHook);
@@ -128,9 +140,32 @@ class Dock : Window
 
     void Position()
     {
+        if (appBar!=null && ActualHeight>0) {
+            var dpi=HwndSource.FromHwnd(dockHandle).CompositionTarget.TransformToDevice;
+            int center,top;
+            if (appBar.Place((int)Math.Ceiling((ActualHeight+8)*dpi.M22),out center,out top)) {
+                Left=center/dpi.M11-ActualWidth/2;
+                Top=top/dpi.M22;
+                return;
+            }
+        }
         Rect area = SystemParameters.WorkArea;
         Left = area.Left + (area.Width - ActualWidth) / 2;
         Top = area.Bottom - ActualHeight - 8;
+    }
+    IntPtr AppBarMessage(IntPtr hwnd,int msg,IntPtr reason,IntPtr value,ref bool handled)
+    {
+        if (msg==appBar.TaskbarCreated) appBar.ExplorerRestarted();
+        else if (msg==appBar.Callback && reason.ToInt32()==2) { // ABN_FULLSCREENAPP
+            Topmost=value==IntPtr.Zero;
+            return IntPtr.Zero;
+        }
+        else if (msg!=appBar.Callback || reason.ToInt32()!=1) return IntPtr.Zero; // ABN_POSCHANGED
+        if (!positionQueued) {
+            positionQueued=true;
+            Dispatcher.BeginInvoke(new Action(delegate { positionQueued=false; if (appBar!=null) Position(); }));
+        }
+        return IntPtr.Zero;
     }
     void SystemChanged(object sender, System.ComponentModel.PropertyChangedEventArgs e)
     {

@@ -165,6 +165,52 @@ internal static class Desktop
     [StructLayout(LayoutKind.Sequential)]
     struct AppBar { public int size; public IntPtr window; public uint message, edge; public int left,top,right,bottom; public IntPtr flags; }
     [DllImport("shell32")] static extern UIntPtr SHAppBarMessage(uint message,ref AppBar data);
+    [DllImport("user32")] static extern int GetSystemMetrics(int index);
+    [DllImport("user32", CharSet=CharSet.Unicode)] internal static extern int RegisterWindowMessage(string name);
+
+    internal sealed class BottomAppBar
+    {
+        internal readonly int Callback = RegisterWindowMessage("PersonalDock.AppBar");
+        internal readonly int TaskbarCreated = RegisterWindowMessage("TaskbarCreated");
+        internal bool Registered { get; private set; }
+        readonly IntPtr window;
+        AppBar reserved;
+
+        internal BottomAppBar(IntPtr window) { this.window=window; }
+
+        internal void ExplorerRestarted() { Registered=false; reserved=new AppBar(); }
+
+        internal bool Place(int height, out int centerX, out int top)
+        {
+            centerX=top=0;
+            var data=new AppBar { size=Marshal.SizeOf(typeof(AppBar)), window=window, message=(uint)Callback, edge=3 };
+            if (!Registered) Registered=SHAppBarMessage(0,ref data)!=UIntPtr.Zero; // ABM_NEW
+            if (!Registered) return false;
+            // Query from the primary screen edge, independent of our own reservation.
+            data.right=GetSystemMetrics(0);
+            data.bottom=GetSystemMetrics(1);
+            data.top=data.bottom-height;
+            if (SHAppBarMessage(2,ref data)==UIntPtr.Zero) return false; // ABM_QUERYPOS
+            data.top=data.bottom-height;
+            if (data.left!=reserved.left || data.top!=reserved.top ||
+                data.right!=reserved.right || data.bottom!=reserved.bottom) {
+                if (SHAppBarMessage(3,ref data)==UIntPtr.Zero) return false; // ABM_SETPOS
+                reserved=data;
+            }
+            centerX=(reserved.left+reserved.right)/2;
+            top=reserved.top;
+            return true;
+        }
+
+        internal void Remove()
+        {
+            if (Registered) {
+                var data=new AppBar { size=Marshal.SizeOf(typeof(AppBar)), window=window };
+                SHAppBarMessage(1,ref data); // ABM_REMOVE
+                Registered=false;
+            }
+        }
+    }
     [DllImport("user32", CharSet=CharSet.Unicode)]
     static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string className,string title);
     [DllImport("user32")] static extern bool ShowWindow(IntPtr window,int command);
