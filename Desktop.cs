@@ -18,6 +18,7 @@ internal static class Desktop
     [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w);
     [DllImport("user32")] static extern IntPtr GetWindow(IntPtr w, uint cmd);
     [DllImport("user32", EntryPoint="GetWindowLongW")] static extern int Style(IntPtr w, int index);
+    [DllImport("user32", EntryPoint="SetWindowLongW")] static extern int SetStyle(IntPtr w,int index,int value);
     [DllImport("user32", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr w,StringBuilder title,int length);
     [DllImport("user32", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr w,StringBuilder title,int length);
     [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr w,out int pid);
@@ -81,10 +82,56 @@ internal static class Desktop
     [StructLayout(LayoutKind.Sequential)]
     struct WindowRect { public int Left, Top, Right, Bottom; }
     [DllImport("user32")] static extern bool GetWindowRect(IntPtr window,out WindowRect rect);
+    [DllImport("user32")] internal static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] static extern bool IsZoomed(IntPtr window);
+    [DllImport("user32")] static extern IntPtr MonitorFromWindow(IntPtr window,uint flags);
     [DllImport("user32")] static extern bool SetWindowPos(IntPtr window,IntPtr after,int x,int y,int cx,int cy,uint flags);
     internal delegate void ForegroundChanged(IntPtr hook,uint evt,IntPtr window,int obj,int child,uint thread,uint time);
     [DllImport("user32")] internal static extern IntPtr SetWinEventHook(uint first,uint last,IntPtr module,ForegroundChanged handler,uint pid,uint thread,uint flags);
     [DllImport("user32")] internal static extern bool UnhookWinEvent(IntPtr hook);
+
+    internal static IntPtr AutoHideWindow(IntPtr previous, IntPtr dock)
+    {
+        IntPtr window=GetForegroundWindow();
+        int pid;
+        GetWindowThreadProcessId(window,out pid);
+        // Keep tracking the underlying app while interacting with the Dock or its menus.
+        if (window==IntPtr.Zero || pid==OwnPid) window=previous;
+        WindowRect bounds;
+        if (window==IntPtr.Zero || !IsWindowVisible(window) || IsIconic(window) ||
+            MonitorFromWindow(window,0)!=MonitorFromWindow(dock,0)) return IntPtr.Zero;
+        if (!IsZoomed(window) && (!GetWindowRect(window,out bounds) || bounds.Left>0 || bounds.Top>0 ||
+            bounds.Right<GetSystemMetrics(0) || bounds.Bottom<GetSystemMetrics(1))) return IntPtr.Zero;
+        var cls=new StringBuilder(64);
+        GetClassName(window,cls,cls.Capacity);
+        switch (cls.ToString()) {
+            case "Progman": case "WorkerW": case "Shell_TrayWnd": case "Shell_SecondaryTrayWnd":
+                return IntPtr.Zero;
+        }
+        return window;
+    }
+
+    internal static bool PointerRevealsDock(IntPtr dock,bool revealed)
+    {
+        ScreenPoint p;
+        WindowRect bar;
+        if (!GetCursorPos(out p) || !GetWindowRect(dock,out bar)) return false;
+        int bottom=GetSystemMetrics(1);
+        if (p.X<0 || p.X>=GetSystemMetrics(0) || p.Y>=bottom) return false;
+        return p.Y>=bottom-2 || (revealed && p.X>=bar.Left && p.X<bar.Right && p.Y>=bar.Top);
+    }
+
+    internal static void OverlayVisible(IntPtr dock,bool visible)
+    {
+        if (visible) SetWindowPos(dock,new IntPtr(-1),0,0,0,0,0x0053); // show on top without activating
+        else ShowWindow(dock,0);
+    }
+
+    internal static void ExcludeFromTaskSwitcher(IntPtr dock)
+    {
+        const int extendedStyle=-20, toolWindow=0x80, appWindow=0x40000;
+        SetStyle(dock,extendedStyle,(Style(dock,extendedStyle) | toolWindow) & ~appWindow);
+    }
 
     internal static void AlignStartPanel(IntPtr dock)
     {
@@ -166,51 +213,6 @@ internal static class Desktop
     struct AppBar { public int size; public IntPtr window; public uint message, edge; public int left,top,right,bottom; public IntPtr flags; }
     [DllImport("shell32")] static extern UIntPtr SHAppBarMessage(uint message,ref AppBar data);
     [DllImport("user32")] static extern int GetSystemMetrics(int index);
-    [DllImport("user32", CharSet=CharSet.Unicode)] internal static extern int RegisterWindowMessage(string name);
-
-    internal sealed class BottomAppBar
-    {
-        internal readonly int Callback = RegisterWindowMessage("PersonalDock.AppBar");
-        internal readonly int TaskbarCreated = RegisterWindowMessage("TaskbarCreated");
-        internal bool Registered { get; private set; }
-        readonly IntPtr window;
-        AppBar reserved;
-
-        internal BottomAppBar(IntPtr window) { this.window=window; }
-
-        internal void ExplorerRestarted() { Registered=false; reserved=new AppBar(); }
-
-        internal bool Place(int height, out int centerX, out int top)
-        {
-            centerX=top=0;
-            var data=new AppBar { size=Marshal.SizeOf(typeof(AppBar)), window=window, message=(uint)Callback, edge=3 };
-            if (!Registered) Registered=SHAppBarMessage(0,ref data)!=UIntPtr.Zero; // ABM_NEW
-            if (!Registered) return false;
-            // Query from the primary screen edge, independent of our own reservation.
-            data.right=GetSystemMetrics(0);
-            data.bottom=GetSystemMetrics(1);
-            data.top=data.bottom-height;
-            if (SHAppBarMessage(2,ref data)==UIntPtr.Zero) return false; // ABM_QUERYPOS
-            data.top=data.bottom-height;
-            if (data.left!=reserved.left || data.top!=reserved.top ||
-                data.right!=reserved.right || data.bottom!=reserved.bottom) {
-                if (SHAppBarMessage(3,ref data)==UIntPtr.Zero) return false; // ABM_SETPOS
-                reserved=data;
-            }
-            centerX=(reserved.left+reserved.right)/2;
-            top=reserved.top;
-            return true;
-        }
-
-        internal void Remove()
-        {
-            if (Registered) {
-                var data=new AppBar { size=Marshal.SizeOf(typeof(AppBar)), window=window };
-                SHAppBarMessage(1,ref data); // ABM_REMOVE
-                Registered=false;
-            }
-        }
-    }
     [DllImport("user32", CharSet=CharSet.Unicode)]
     static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string className,string title);
     [DllImport("user32")] static extern bool ShowWindow(IntPtr window,int command);

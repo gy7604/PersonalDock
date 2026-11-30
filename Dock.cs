@@ -29,6 +29,9 @@ class Dock : Window
     List<Desktop.Entry> windows = new List<Desktop.Entry>();
     readonly Dictionary<string,string> targets = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
     readonly DispatcherTimer timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+    readonly DispatcherTimer edgeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(75) };
+    readonly Stopwatch edgeDwell = new Stopwatch();
+    readonly TranslateTransform dockMotion = new TranslateTransform();
     readonly Canvas bursts = new Canvas { IsHitTestVisible = false };
     readonly TextBlock clock = new TextBlock { FontFamily = new FontFamily("Segoe UI"), FontSize = 14 };
     readonly TextBlock date = new TextBlock { FontFamily = new FontFamily("Malgun Gothic"), FontSize = 11 };
@@ -40,9 +43,10 @@ class Dock : Window
     bool openingTrayMenu;
 
     Desktop.ForegroundChanged foregroundChanged;
-    IntPtr foregroundHook, dockHandle;
-    Desktop.BottomAppBar appBar;
-    bool positionQueued;
+    IntPtr foregroundHook, locationHook, dockHandle;
+    bool locationUpdateQueued;
+    IntPtr autoHideWindow;
+    bool dockRevealed=true;
 
     [STAThread]
     static int Main(string[] args)
@@ -84,12 +88,16 @@ class Dock : Window
         Background = Brushes.Transparent;
         ShowInTaskbar = false;
         ShowActivated = false;
+        SourceInitialized += delegate {
+            dockHandle=new WindowInteropHelper(this).Handle;
+            Desktop.ExcludeFromTaskSwitcher(dockHandle);
+        };
         Topmost = true;
         SizeToContent = SizeToContent.WidthAndHeight;
         WindowStartupLocation = WindowStartupLocation.Manual;
         tray.Child = new ScrollViewer { Content = row, Focusable = false, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
         tray.Padding = new Thickness(20, 2, 20, 3);
-        var stack = new Grid();
+        var stack = new Grid { RenderTransform=dockMotion };
         stack.Children.Add(shelf);
         stack.Children.Add(tray);
         stack.Children.Add(bursts);
@@ -100,34 +108,45 @@ class Dock : Window
         PreviewDragLeave += delegate { dropMark.Visibility=Visibility.Hidden; };
         Content = stack;
         windows = Desktop.Windows();
+        edgeTimer.Tick += delegate { UpdateAutoHide(); };
         timer.Tick += delegate {
 
             if (!checking && suppressTaskbar) Desktop.TaskbarVisible(false);
-            if (appBar!=null && !appBar.Registered) Position();
-            if (!checking) Desktop.AlignStartPanel(dockHandle);
+            if (!checking && dockRevealed) Desktop.AlignStartPanel(dockHandle);
             Poll();
         };
         Loaded += delegate {
             if (!checking) {
-                dockHandle = new WindowInteropHelper(this).Handle;
-                appBar=new Desktop.BottomAppBar(dockHandle);
-                HwndSource.FromHwnd(dockHandle).AddHook(AppBarMessage);
                 Position();
-                foregroundChanged = delegate { Desktop.AlignStartPanel(dockHandle); };
+                foregroundChanged = delegate(IntPtr hook,uint evt,IntPtr window,int obj,int child,uint thread,uint time) {
+                    if (evt==0x800B) { // EVENT_OBJECT_LOCATIONCHANGE for the foreground window itself
+                        if (obj!=0 || child!=0 || locationUpdateQueued || window!=Desktop.GetForegroundWindow()) return;
+                        locationUpdateQueued=true;
+                        Dispatcher.BeginInvoke(DispatcherPriority.Input,new Action(delegate {
+                            locationUpdateQueued=false;
+                            UpdateAutoHide();
+                        }));
+                        return;
+                    }
+                    Dispatcher.BeginInvoke(new Action(delegate {
+                        UpdateAutoHide();
+                        if (dockHandle!=IntPtr.Zero && dockRevealed) Desktop.AlignStartPanel(dockHandle);
+                    }));
+                };
                 foregroundHook = Desktop.SetWinEventHook(3,3,IntPtr.Zero,foregroundChanged,0,0,0);
+                locationHook = Desktop.SetWinEventHook(0x800B,0x800B,IntPtr.Zero,foregroundChanged,0,0,2);
                 Desktop.AlignStartPanel(dockHandle);
+                UpdateAutoHide();
+                edgeTimer.Start();
             }
             if (!checking && suppressTaskbar) Desktop.TaskbarVisible(false);
             timer.Start();
         };
-        Closing += delegate {
-            if (appBar==null) return;
-            HwndSource.FromHwnd(dockHandle).RemoveHook(AppBarMessage);
-            appBar.Remove();
-            appBar=null;
-        };
         Closed += delegate {
+            dockHandle=IntPtr.Zero;
+            edgeTimer.Stop();
             if (foregroundHook != IntPtr.Zero) Desktop.UnhookWinEvent(foregroundHook);
+            if (locationHook != IntPtr.Zero) Desktop.UnhookWinEvent(locationHook);
             timer.Stop();
             if (!checking && suppressTaskbar) Desktop.TaskbarVisible(true);
         };
@@ -137,35 +156,53 @@ class Dock : Window
         SystemParameters.StaticPropertyChanged += SystemChanged;
         Closed += delegate { SystemParameters.StaticPropertyChanged -= SystemChanged; };
     }
+    void UpdateAutoHide()
+    {
+        if (dockHandle==IntPtr.Zero) return;
+        bool wasAutoHide=autoHideWindow!=IntPtr.Zero;
+        autoHideWindow=Desktop.AutoHideWindow(autoHideWindow,dockHandle);
+        bool autoHide=autoHideWindow!=IntPtr.Zero;
+        bool keepVisible=dockRevealed && wasAutoHide;
+        bool pointerInRange=autoHide && Desktop.PointerRevealsDock(dockHandle,keepVisible);
+        if (pointerInRange && !keepVisible) edgeDwell.Start();
+        else edgeDwell.Reset();
+        bool show=!autoHide || (pointerInRange && (keepVisible || edgeDwell.ElapsedMilliseconds>=2000)) ||
+            openingTrayMenu || dragging!=null || dropMark.IsVisible ||
+            row.Children.OfType<Button>().Any(b=>b.ContextMenu!=null && b.ContextMenu.IsOpen);
+        if (show==dockRevealed) return;
+        dockRevealed=show;
+        var surface=(Grid)Content;
+        double opacity=surface.Opacity, offset=dockMotion.Y;
+        double target=show ? 1 : 0;
+        surface.Opacity=target;
+        dockMotion.Y=show ? 0 : 6;
+        if (!SystemParameters.ClientAreaAnimation) {
+            surface.BeginAnimation(OpacityProperty,null);
+            dockMotion.BeginAnimation(TranslateTransform.YProperty,null);
+            Desktop.OverlayVisible(dockHandle,show);
+            return;
+        }
+        if (show) Desktop.OverlayVisible(dockHandle,true);
+        // Reverse from the current frame when the pointer or window state changes mid-transition.
+        var duration=TimeSpan.FromMilliseconds((show ? 125 : 100)*Math.Abs(target-opacity));
+        var fade=new DoubleAnimation(opacity,target,duration) {
+            EasingFunction=new QuadraticEase { EasingMode=EasingMode.EaseOut }, FillBehavior=FillBehavior.Stop
+        };
+        var slide=new DoubleAnimation(offset,show ? 0 : 6,duration) {
+            EasingFunction=fade.EasingFunction, FillBehavior=FillBehavior.Stop
+        };
+        if (!show) fade.Completed+=delegate {
+            if (!dockRevealed && dockHandle!=IntPtr.Zero && surface.Opacity==0) Desktop.OverlayVisible(dockHandle,false);
+        };
+        surface.BeginAnimation(OpacityProperty,fade);
+        dockMotion.BeginAnimation(TranslateTransform.YProperty,slide);
+    }
 
     void Position()
     {
-        if (appBar!=null && ActualHeight>0) {
-            var dpi=HwndSource.FromHwnd(dockHandle).CompositionTarget.TransformToDevice;
-            int center,top;
-            if (appBar.Place((int)Math.Ceiling((ActualHeight+8)*dpi.M22),out center,out top)) {
-                Left=center/dpi.M11-ActualWidth/2;
-                Top=top/dpi.M22;
-                return;
-            }
-        }
         Rect area = SystemParameters.WorkArea;
         Left = area.Left + (area.Width - ActualWidth) / 2;
         Top = area.Bottom - ActualHeight - 8;
-    }
-    IntPtr AppBarMessage(IntPtr hwnd,int msg,IntPtr reason,IntPtr value,ref bool handled)
-    {
-        if (msg==appBar.TaskbarCreated) appBar.ExplorerRestarted();
-        else if (msg==appBar.Callback && reason.ToInt32()==2) { // ABN_FULLSCREENAPP
-            Topmost=value==IntPtr.Zero;
-            return IntPtr.Zero;
-        }
-        else if (msg!=appBar.Callback || reason.ToInt32()!=1) return IntPtr.Zero; // ABN_POSCHANGED
-        if (!positionQueued) {
-            positionQueued=true;
-            Dispatcher.BeginInvoke(new Action(delegate { positionQueued=false; if (appBar!=null) Position(); }));
-        }
-        return IntPtr.Zero;
     }
     void SystemChanged(object sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
